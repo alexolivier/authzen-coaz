@@ -171,7 +171,7 @@ describe("COAZ MCP Server E2E", () => {
       const result = await client.callTool({ name: "get_customer", arguments: { customer_id: "cust-123" } });
 
       expect(result.isError).toBe(true);
-      expect((result.content as ToolContent[])[0].text).toContain("-32401");
+      expect((result.content as ToolContent[])[0].text).toContain("-32001");
       await client.close();
     });
   });
@@ -203,7 +203,7 @@ describe("COAZ MCP Server E2E", () => {
 
       // #then
       expect(result.isError).toBe(true);
-      expect((result.content as ToolContent[])[0].text).toContain("-32401");
+      expect((result.content as ToolContent[])[0].text).toContain("-32001");
       await client.close();
     });
 
@@ -220,7 +220,7 @@ describe("COAZ MCP Server E2E", () => {
 
       // #then
       expect(result.isError).toBe(true);
-      expect((result.content as ToolContent[])[0].text).toContain("-32401");
+      expect((result.content as ToolContent[])[0].text).toContain("-32001");
       await client.close();
     });
   });
@@ -232,9 +232,10 @@ describe("COAZ MCP Server E2E", () => {
         protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "raw-test", version: "1.0.0" },
       });
 
-      // #then
-      expect((res.body.error as { code: number }).code).toBe(-32401);
-      expect((res.body.error as { message: string }).message).toContain("Missing access token");
+      // #then — without a valid token the request cannot be constructed: a
+      // COAZ mapping error, reported as JSON-RPC -32602.
+      expect((res.body.error as { code: number }).code).toBe(-32602);
+      expect((res.body.error as { message: string }).message).toContain("missing access token");
     });
 
     it("rejects expired token at initialize", async () => {
@@ -242,8 +243,8 @@ describe("COAZ MCP Server E2E", () => {
         protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "raw-test", version: "1.0.0" },
       }, await mintToken(ADMIN, "-1h"));
 
-      expect((res.body.error as { code: number }).code).toBe(-32401);
-      expect((res.body.error as { message: string }).message).toContain("Token validation failed");
+      expect((res.body.error as { code: number }).code).toBe(-32602);
+      expect((res.body.error as { message: string }).message).toContain("token validation failed");
     });
 
     it("rejects garbage token at initialize", async () => {
@@ -251,8 +252,22 @@ describe("COAZ MCP Server E2E", () => {
         protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "raw-test", version: "1.0.0" },
       }, "not-a-jwt");
 
-      expect((res.body.error as { code: number }).code).toBe(-32401);
-      expect((res.body.error as { message: string }).message).toContain("Token validation failed");
+      expect((res.body.error as { code: number }).code).toBe(-32602);
+      expect((res.body.error as { message: string }).message).toContain("token validation failed");
+    });
+  });
+
+  describe("unknown methods", () => {
+    it("denies a method with no mapping (fail closed)", async () => {
+      // #given — a method that is neither pass-through nor mapped
+      const token = await mintToken(ADMIN);
+      const sid = await initSession(token);
+
+      // #when
+      const res = await rawJsonRpc("foo/bar", {}, token, sid);
+
+      // #then — authorization denial, per {{COAZMCP}} "Unknown Methods"
+      expect((res.body.error as { code: number }).code).toBe(-32001);
     });
   });
 
@@ -324,7 +339,7 @@ describe("COAZ MCP Server E2E", () => {
       const res = await rawJsonRpc("resources/read", { uri: "doc://internal/runbook" }, token, sid);
 
       // #then
-      expect((res.body.error as { code: number }).code).toBe(-32401);
+      expect((res.body.error as { code: number }).code).toBe(-32001);
     });
 
     it("permits read of customers index", async () => {
@@ -405,7 +420,7 @@ describe("COAZ MCP Server E2E", () => {
       );
 
       // #then
-      expect((res.body.error as { code: number }).code).toBe(-32401);
+      expect((res.body.error as { code: number }).code).toBe(-32001);
     });
   });
 });

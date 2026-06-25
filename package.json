@@ -11,8 +11,8 @@
   },
   "dependencies": {
     "@hono/node-server": "^1.14.0",
+    "@marcbachmann/cel-js": "^7.6.1",
     "@modelcontextprotocol/sdk": "^1.12.0",
-    "cel-js": "^0.8.2",
     "hono": "^4.7.0",
     "jose": "^6.0.11",
     "zod": "^3.25.76"
