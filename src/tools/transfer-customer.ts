@@ -25,24 +25,24 @@ export const transferCustomer: RegisteredTool = {
       required: ["customer_id", "source_region", "destination_region"],
       "x-authzen-mapping": {
         subject: {
-          type: "token.role",
-          id: "token.sub",
-          properties: { department: "token.department" },
+          type: "$token.role",
+          id: "$token.sub",
+          properties: { department: "$token.department" },
         },
-        context: { agent: "token.client_id" },
+        context: { agent: "$token.?client_id" },
         evaluations: [
           {
-            action: { name: "'read'" },
+            action: { name: "read" },
             resource: {
-              type: "'customer_region'",
-              id: "params.arguments.source_region",
+              type: "customer_region",
+              id: "$params.arguments.source_region",
             },
           },
           {
-            action: { name: "'write'" },
+            action: { name: "write" },
             resource: {
-              type: "'customer_region'",
-              id: "params.arguments.destination_region",
+              type: "customer_region",
+              id: "$params.arguments.destination_region",
             },
           },
         ],
