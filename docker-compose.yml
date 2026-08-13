@@ -1,6 +1,6 @@
 services:
   cerbos:
-    image: ghcr.io/cerbos/cerbos:0.51.0
+    image: ghcr.io/cerbos/cerbos:0.55.0
     ports:
       - "3592:3592"
       - "3593:3593"

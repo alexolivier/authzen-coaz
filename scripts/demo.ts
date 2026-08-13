@@ -93,8 +93,27 @@ function captureStdout(stream: ReadableStream<Uint8Array>): void {
   })();
 }
 
-/** The server writes to a pipe, so its log can arrive after the response. */
-const settle = (): Promise<void> => new Promise((r) => setTimeout(r, 150));
+const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
+
+/**
+ * Wait until the server's stdout goes quiet.
+ *
+ * The server writes to a pipe, so its log of a call can arrive after the HTTP
+ * response. A fixed delay is enough on a workstation but races on a slower CI
+ * runner, where a late block would land in the next step and change the
+ * generated document between runs. Sample the buffer instead, and return once
+ * two consecutive samples agree.
+ */
+async function settle(): Promise<void> {
+  const deadline = Date.now() + 5000;
+  let previous = -1;
+  while (Date.now() < deadline) {
+    await sleep(120);
+    const count = blocks.length + (pending ? 1 : 0);
+    if (count === previous) return;
+    previous = count;
+  }
+}
 
 async function drain(prefixes: string[]): Promise<string[]> {
   await settle();

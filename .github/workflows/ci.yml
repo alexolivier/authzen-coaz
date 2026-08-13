@@ -1,0 +1,66 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Typecheck, test, and verify the walkthrough
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.x
+
+      - run: bun install --frozen-lockfile
+
+      # The test suite and the walkthrough both need a live AuthZEN PDP. Compose
+      # is used rather than a service container because the PDP mounts policies/
+      # from the repository, which does not exist until checkout has run.
+      - name: Start the Cerbos PDP
+        run: docker compose up -d
+
+      - name: Wait for the PDP
+        run: |
+          for _ in $(seq 1 60); do
+            if curl -sf http://localhost:3592/.well-known/authzen-configuration >/dev/null; then
+              echo "PDP ready"
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "PDP did not become ready within 60s"
+          exit 1
+
+      - run: bun run typecheck
+
+      - run: bun test
+
+      # DEMO.md is generated. Regenerating it here proves the walkthrough still
+      # runs end to end, and the diff proves the committed document matches what
+      # the current code actually does.
+      - name: Regenerate the walkthrough
+        run: bun run demo
+
+      - name: Check DEMO.md is up to date
+        run: |
+          if ! git diff --quiet -- DEMO.md; then
+            echo "::error file=DEMO.md::DEMO.md does not match the current behavior. Run 'bun run demo' and commit the result."
+            git diff -- DEMO.md
+            exit 1
+          fi
+          echo "DEMO.md is up to date"
+
+      - name: Cerbos PDP logs
+        if: failure()
+        run: docker compose logs --no-color cerbos
