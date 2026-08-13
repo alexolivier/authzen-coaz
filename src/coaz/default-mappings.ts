@@ -7,59 +7,63 @@ import {
   GetTaskRequestSchema,
   InitializeRequestSchema,
   ListPromptsRequestSchema,
-  ListResourceTemplatesRequestSchema,
   ListResourcesRequestSchema,
   ListTasksRequestSchema,
   ListToolsRequestSchema,
+  PingRequestSchema,
   ReadResourceRequestSchema,
   SetLevelRequestSchema,
   SubscribeRequestSchema,
   UnsubscribeRequestSchema,
 } from "@modelcontextprotocol/sdk/types.js";
-import type { AuthZenMapping } from "./types.js";
+import type { AuthZenMapping, Template } from "./types.js";
 
-// Per the profile, expressions are `$`-prefixed and literals are bare values
-// ({{COAZMCP}} "Expressions and Literals"). `subject.id` is `$token.sub`, the
-// trust-anchored subject identity verified by the PEP; the agent identity is
-// carried in `context.agent` via optional selection so it is omitted when the
-// token has no `client_id`.
-const subject = { type: "identity", id: "$token.sub" };
-const baseContext = { agent: "$token.?client_id" };
-const serverResource = { type: "mcp_server", id: "$token.aud" };
+/**
+ * The per-method default mappings of {{COAZMCP}} 7.
+ *
+ * Every default mapping uses the `evaluation` envelope and shares the same
+ * subject and agent context: `subject.id` is `$token.sub`, this binding's
+ * trust-anchored field, and the agent identity is carried in `context.agent` by
+ * optional selection so the field is omitted when the token has no `client_id`.
+ */
+const subject: Template = { type: "identity", id: "$token.sub" };
+const agentContext: Template = { agent: "$token.?client_id" };
 
-function serverScoped(
-  actionName: string,
-  context: Record<string, string> = baseContext,
-): AuthZenMapping {
+/**
+ * For methods that target the MCP server as a whole, `resource.id` identifies
+ * this server. MCP audience-binds access tokens to the target server via
+ * resource indicators [RFC8707], so the identity is carried in `aud`; the PEP
+ * narrows a multi-valued `aud` to the single server-identifying member.
+ */
+const serverResource: Template = { type: "mcp_server", id: "$token.aud" };
+
+function serverScoped(action: string, context: Template = agentContext): AuthZenMapping {
   return {
-    subject,
-    context,
-    evaluations: [{ action: { name: actionName }, resource: serverResource }],
+    evaluation: {
+      subject,
+      context,
+      action: { name: action },
+      resource: serverResource,
+    },
   };
 }
 
-function resourceScoped(
-  actionName: string,
-  resourceType: string,
-  idExpr: string,
-): AuthZenMapping {
+function itemScoped(action: string, type: string, id: string): AuthZenMapping {
   return {
-    subject,
-    context: baseContext,
-    evaluations: [
-      {
-        action: { name: actionName },
-        resource: { type: resourceType, id: idExpr },
-      },
-    ],
+    evaluation: {
+      subject,
+      context: agentContext,
+      action: { name: action },
+      resource: { type, id },
+    },
   };
 }
 
 const INITIALIZE = InitializeRequestSchema.shape.method.value;
+const PING = PingRequestSchema.shape.method.value;
 const TOOLS_LIST = ListToolsRequestSchema.shape.method.value;
 const TOOLS_CALL = CallToolRequestSchema.shape.method.value;
 const RESOURCES_LIST = ListResourcesRequestSchema.shape.method.value;
-const RESOURCE_TEMPLATES_LIST = ListResourceTemplatesRequestSchema.shape.method.value;
 const RESOURCES_READ = ReadResourceRequestSchema.shape.method.value;
 const RESOURCES_SUBSCRIBE = SubscribeRequestSchema.shape.method.value;
 const RESOURCES_UNSUBSCRIBE = UnsubscribeRequestSchema.shape.method.value;
@@ -72,81 +76,70 @@ const TASKS_GET = GetTaskRequestSchema.shape.method.value;
 const TASKS_RESULT = GetTaskPayloadRequestSchema.shape.method.value;
 const TASKS_CANCEL = CancelTaskRequestSchema.shape.method.value;
 
-export type SdkMethod =
-  | typeof INITIALIZE
-  | typeof TOOLS_LIST
-  | typeof TOOLS_CALL
-  | typeof RESOURCES_LIST
-  | typeof RESOURCE_TEMPLATES_LIST
-  | typeof RESOURCES_READ
-  | typeof RESOURCES_SUBSCRIBE
-  | typeof RESOURCES_UNSUBSCRIBE
-  | typeof PROMPTS_LIST
-  | typeof PROMPTS_GET
-  | typeof COMPLETION_COMPLETE
-  | typeof LOGGING_SET_LEVEL
-  | typeof TASKS_LIST
-  | typeof TASKS_GET
-  | typeof TASKS_RESULT
-  | typeof TASKS_CANCEL;
-
 export const DEFAULT_MAPPINGS: Record<string, AuthZenMapping> = {
-  // Lifecycle. `ping` is a pass-through operation (handled in the PEP, never
-  // sent to the PDP) and so has no mapping here.
+  // Lifecycle ({{COAZMCP}} 7.1). `ping` is pass-through and so has no mapping.
   [INITIALIZE]: serverScoped(INITIALIZE, {
-    ...baseContext,
+    ...agentContext,
     protocol_version: "$params.protocolVersion",
   }),
 
-  // Tools
+  // Tools ({{COAZMCP}} 7.2). The `tools/call` mapping applies to any tool that
+  // declares no `x-authzen-mapping`; the tool itself is the resource, and the
+  // action is the method, not the tool name.
   [TOOLS_LIST]: serverScoped(TOOLS_LIST),
-  [TOOLS_CALL]: {
-    subject,
-    context: baseContext,
-    evaluations: [
-      {
-        action: { name: "$params.name" },
-        resource: { type: "tool", id: "$params.name" },
-      },
-    ],
-  },
+  [TOOLS_CALL]: itemScoped(TOOLS_CALL, "tool", "$params.name"),
 
-  // Resources
+  // Resources ({{COAZMCP}} 7.3). Subscribe and unsubscribe share the shape of
+  // `resources/read`; only `action.name` differs.
   [RESOURCES_LIST]: serverScoped(RESOURCES_LIST),
-  [RESOURCE_TEMPLATES_LIST]: serverScoped(RESOURCE_TEMPLATES_LIST),
-  [RESOURCES_READ]: resourceScoped(RESOURCES_READ, "resource", "$params.uri"),
-  [RESOURCES_SUBSCRIBE]: resourceScoped(RESOURCES_SUBSCRIBE, "resource", "$params.uri"),
-  [RESOURCES_UNSUBSCRIBE]: resourceScoped(RESOURCES_UNSUBSCRIBE, "resource", "$params.uri"),
+  [RESOURCES_READ]: itemScoped(RESOURCES_READ, "resource", "$params.uri"),
+  [RESOURCES_SUBSCRIBE]: itemScoped(RESOURCES_SUBSCRIBE, "resource", "$params.uri"),
+  [RESOURCES_UNSUBSCRIBE]: itemScoped(RESOURCES_UNSUBSCRIBE, "resource", "$params.uri"),
 
-  // Prompts
+  // Prompts ({{COAZMCP}} 7.4)
   [PROMPTS_LIST]: serverScoped(PROMPTS_LIST),
-  [PROMPTS_GET]: resourceScoped(PROMPTS_GET, "prompt", "$params.name"),
+  [PROMPTS_GET]: itemScoped(PROMPTS_GET, "prompt", "$params.name"),
 
-  // Completion. The reference target (prompt vs resource) is selected from the
-  // completion ref type ({{COAZMCP}} "Completion").
+  // Completion ({{COAZMCP}} 7.5). The reference target — prompt or resource —
+  // is selected from the completion ref type. Only the leading `$` marks the
+  // value as an expression; the rest is ordinary CEL, so the branches read
+  // `params.ref.name` rather than `$params.ref.name`.
   [COMPLETION_COMPLETE]: {
-    subject,
-    context: baseContext,
-    evaluations: [
-      {
-        action: { name: COMPLETION_COMPLETE },
-        resource: {
-          type: "$params.ref.type == 'ref/prompt' ? 'prompt' : 'resource'",
-          id: "$params.ref.type == 'ref/prompt' ? params.ref.name : params.ref.uri",
-        },
+    evaluation: {
+      subject,
+      context: agentContext,
+      action: { name: COMPLETION_COMPLETE },
+      resource: {
+        type: "$params.ref.type == 'ref/prompt' ? 'prompt' : 'resource'",
+        id: "$params.ref.type == 'ref/prompt' ? params.ref.name : params.ref.uri",
       },
-    ],
+    },
   },
 
-  // Logging
+  // Logging ({{COAZMCP}} 7.6)
   [LOGGING_SET_LEVEL]: serverScoped(LOGGING_SET_LEVEL, {
-    ...baseContext,
+    ...agentContext,
     level: "$params.level",
   }),
 
-  // Tasks
+  // Tasks ({{COAZMCP}} 7.7). `tasks/result` and `tasks/cancel` share the shape
+  // of `tasks/get`; only `action.name` differs.
   [TASKS_LIST]: serverScoped(TASKS_LIST),
-  [TASKS_GET]: resourceScoped(TASKS_GET, "task", "$params.taskId"),
-  [TASKS_RESULT]: resourceScoped(TASKS_RESULT, "task", "$params.taskId"),
-  [TASKS_CANCEL]: resourceScoped(TASKS_CANCEL, "task", "$params.taskId"),
-} satisfies Partial<Record<SdkMethod, AuthZenMapping>>;
+  [TASKS_GET]: itemScoped(TASKS_GET, "task", "$params.taskId"),
+  [TASKS_RESULT]: itemScoped(TASKS_RESULT, "task", "$params.taskId"),
+  [TASKS_CANCEL]: itemScoped(TASKS_CANCEL, "task", "$params.taskId"),
+
+  // Note: this binding defines no default mapping for `resources/templates/list`,
+  // so it falls under Unknown Methods ({{COAZMCP}} 7.9) and is denied. Adding a
+  // local mapping for it here would not be conformant — only the pass-through
+  // set proceeds without a PDP decision.
+};
+
+/**
+ * Pass-through operations ({{COAZMCP}} 7.8): the PEP MUST NOT call the PDP for
+ * these and MUST allow them to proceed. They are listed explicitly so that the
+ * absence of a mapping is never interpreted as a deny.
+ */
+export function isPassThrough(method: string): boolean {
+  return method === PING || method.startsWith("notifications/");
+}

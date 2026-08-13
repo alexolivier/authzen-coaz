@@ -1,19 +1,38 @@
 import { Environment, Optional } from "@marcbachmann/cel-js";
 import { mappingError } from "./errors.js";
-import type { AuthZenMapping } from "./types.js";
+import type { EvaluationRequest, EvaluationsRequest } from "../authzen/types.js";
+import type { ParsedMapping, Template } from "./types.js";
 
-interface ResolverContext {
+/** The input variables this binding exposes to expressions ({{COAZMCP}} 3). */
+export interface InputVariables {
+  /** The `params` object of the MCP JSON-RPC request being authorized. */
   params: Record<string, unknown>;
+  /** The complete set of decoded claims of the validated access token. */
   token: Record<string, unknown>;
 }
+
+/**
+ * An Access Evaluation request as resolved from a mapping. `subject` is
+ * optional here because a mapping MAY omit it; the PEP completes and anchors it
+ * before the request is sent ({{COAZMCP}} 8, 9).
+ */
+export type UnanchoredEvaluationRequest = Omit<EvaluationRequest, "subject"> & {
+  subject?: EvaluationRequest["subject"];
+};
+
+/** A resolved mapping: the AuthZEN request, and the API its envelope names. */
+export type ResolvedRequest =
+  | { envelope: "evaluation"; request: UnanchoredEvaluationRequest }
+  | { envelope: "evaluations"; request: EvaluationsRequest };
 
 /**
  * A single CEL environment, reused across evaluations.
  *
  * `enableOptionalTypes` turns on CEL optional selection (the `.?` operator),
- * which is how the MCP profile populates OPTIONAL fields from claims/params
- * that may be absent ({{COAZMCP}} "Expressions and Literals"). An optional that
- * has no value resolves to {@link ABSENT}, causing its field to be omitted.
+ * which is how a mapping populates an OPTIONAL field from a claim or parameter
+ * that may be absent ({{COAZMCP}} 4). An optional with no value resolves to
+ * {@link ABSENT} and its field is omitted from the constructed request, while
+ * plain field selection on a missing key is an evaluation error.
  * `unlistedVariablesAreDyn` lets expressions reference `params` and `token`
  * without a static schema.
  */
@@ -37,16 +56,29 @@ function normalize(value: unknown): unknown {
   return value;
 }
 
+/**
+ * Apply this binding's literal/expression discriminator ({{COAZMCP}} 4): a
+ * string whose first character is `$` is an expression and the text following
+ * the `$` is the expression itself. Returns that text, or `undefined` when the
+ * value is a literal — including a `$$`-escaped string, whose leading `$$`
+ * denotes a single literal `$`.
+ */
+export function expressionOf(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  if (value.startsWith("$$")) return undefined;
+  return value.startsWith("$") ? value.slice(1) : undefined;
+}
+
 function evaluateExpression(
   expr: string,
-  context: ResolverContext,
+  vars: InputVariables,
 ): unknown | typeof ABSENT {
   let result: unknown;
   try {
-    result = env.evaluate(expr, context as unknown as Record<string, unknown>);
+    result = env.evaluate(expr, vars as unknown as Record<string, unknown>);
   } catch (err) {
-    // A failed evaluation — e.g. selecting a missing key without `.?` — is a
-    // mapping error: the PEP cannot construct a valid request.
+    // A failed evaluation — e.g. selecting a missing key without `.?` — means
+    // the PEP cannot construct a valid request: a mapping error.
     throw mappingError(
       `expression '$${expr}' failed: ${err instanceof Error ? err.message.split("\n")[0] : String(err)}`,
     );
@@ -58,69 +90,85 @@ function evaluateExpression(
   return normalize(result);
 }
 
-/**
- * Resolve a single mapping leaf, applying the profile's literal/expression
- * discriminator ({{COAZMCP}} "Expressions and Literals"):
- *
- * - a string beginning with a single `$` is a CEL expression;
- * - a string beginning with `$$` is a literal whose leading `$` was doubled;
- * - any other value is a literal, used verbatim.
- */
-function resolveLeaf(
-  value: unknown,
-  context: ResolverContext,
-): unknown | typeof ABSENT {
-  if (typeof value === "string") {
-    if (value.startsWith("$$")) return value.slice(1); // escaped literal "$..."
-    if (value.startsWith("$")) return evaluateExpression(value.slice(1), context);
-    return value; // bare literal string
-  }
-  return value; // number, boolean, null, or array literal
-}
-
 function resolveValue(
   value: unknown,
-  context: ResolverContext,
+  vars: InputVariables,
 ): unknown | typeof ABSENT {
   if (value !== null && typeof value === "object" && !Array.isArray(value)) {
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(value)) {
-      const resolved = resolveValue(v, context);
-      if (resolved !== ABSENT) out[k] = resolved; // omit absent fields
+      const resolved = resolveValue(v, vars);
+      if (resolved !== ABSENT) out[k] = resolved; // absent fields are omitted
     }
     return out;
   }
-  return resolveLeaf(value, context);
+
+  const expr = expressionOf(value);
+  if (expr !== undefined) return evaluateExpression(expr, vars);
+  if (typeof value === "string" && value.startsWith("$$")) return value.slice(1);
+  return value; // literal: string, number, boolean, null, or list
 }
 
-export interface ResolvedEvaluation {
-  action?: Record<string, unknown>;
-  resource: Record<string, unknown>;
+function resolveTemplate(
+  template: Template,
+  vars: InputVariables,
+): Record<string, unknown> {
+  return resolveValue(template, vars) as Record<string, unknown>;
 }
 
-export interface ResolvedMapping {
-  subject: Record<string, unknown>;
-  context?: Record<string, unknown>;
-  evaluations: ResolvedEvaluation[];
+/**
+ * A required field that resolved to absent or null leaves the request invalid,
+ * which is a mapping error ({{COAZFW}} 2.6, {{COAZMCP}} 4).
+ */
+function requireField(
+  obj: Record<string, unknown> | undefined,
+  field: string,
+  path: string,
+): void {
+  const value = obj?.[field];
+  if (value === undefined || value === null) {
+    throw mappingError(`${path}.${field} is required but resolved to absent or null`);
+  }
 }
 
 export function resolveMapping(
-  mapping: AuthZenMapping,
-  params: Record<string, unknown>,
-  tokenClaims: Record<string, unknown>,
-): ResolvedMapping {
-  const ctx: ResolverContext = { params, token: tokenClaims };
-  const subject = resolveValue(mapping.subject, ctx);
-  return {
-    subject: (subject === ABSENT ? {} : subject) as Record<string, unknown>,
-    context: mapping.context
-      ? (resolveValue(mapping.context, ctx) as Record<string, unknown>)
-      : undefined,
-    evaluations: mapping.evaluations.map((entry) => ({
-      action: entry.action
-        ? (resolveValue(entry.action, ctx) as Record<string, unknown>)
-        : undefined,
-      resource: resolveValue(entry.resource, ctx) as Record<string, unknown>,
-    })),
+  mapping: ParsedMapping,
+  vars: InputVariables,
+): ResolvedRequest {
+  if (mapping.envelope === "evaluation") {
+    const body = mapping.body;
+    const request: UnanchoredEvaluationRequest = {
+      ...(body.subject ? { subject: resolveTemplate(body.subject, vars) } : {}),
+      action: resolveTemplate(body.action, vars),
+      resource: resolveTemplate(body.resource, vars),
+      ...(body.context ? { context: resolveTemplate(body.context, vars) } : {}),
+    };
+
+    requireField(request.action, "name", "evaluation.action");
+    requireField(request.resource, "type", "evaluation.resource");
+    return { envelope: "evaluation", request };
+  }
+
+  const body = mapping.body;
+  const top = {
+    ...(body.subject ? { subject: resolveTemplate(body.subject, vars) } : {}),
+    ...(body.action ? { action: resolveTemplate(body.action, vars) } : {}),
+    ...(body.resource ? { resource: resolveTemplate(body.resource, vars) } : {}),
+    ...(body.context ? { context: resolveTemplate(body.context, vars) } : {}),
   };
+
+  const evaluations = body.evaluations.map((entry) => ({
+    ...(entry.action ? { action: resolveTemplate(entry.action, vars) } : {}),
+    ...(entry.resource ? { resource: resolveTemplate(entry.resource, vars) } : {}),
+    ...(entry.context ? { context: resolveTemplate(entry.context, vars) } : {}),
+  }));
+
+  // Per-entry fields override top-level defaults ({{AUTHZEN}} 7); the required
+  // fields are checked against whichever applies to each decision.
+  evaluations.forEach((entry, i) => {
+    requireField(entry.action ?? top.action, "name", `evaluations.evaluations[${i}].action`);
+    requireField(entry.resource ?? top.resource, "type", `evaluations.evaluations[${i}].resource`);
+  });
+
+  return { envelope: "evaluations", request: { ...top, evaluations } };
 }

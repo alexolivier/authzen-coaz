@@ -1,4 +1,10 @@
 apiVersion: api.cerbos.dev/v1
+# Server-scoped default mappings (COAZ-MCP 7): resource.type is `mcp_server`,
+# resource.id is the server identifier from the token `aud`, and the subject is
+# the token-anchored `identity` subject every default mapping carries.
+#
+# `resources/templates/list` is deliberately absent: the binding defines no
+# default mapping for it, so it is an unknown method and is denied (7.9).
 resourcePolicy:
   version: default
   resource: mcp_server
@@ -7,7 +13,6 @@ resourcePolicy:
         - "initialize"
         - "tools/list"
         - "resources/list"
-        - "resources/templates/list"
         - "prompts/list"
         - "tasks/list"
         - "logging/setLevel"

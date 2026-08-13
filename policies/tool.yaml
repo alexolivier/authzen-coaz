@@ -1,0 +1,18 @@
+apiVersion: api.cerbos.dev/v1
+# The default `tools/call` mapping (COAZ-MCP 7.2), which applies to any tool
+# that declares no `x-authzen-mapping`: the action is the method `tools/call`
+# and the resource is the tool itself, identified by name.
+#
+# Both the action and the subject here come from the binding's default mapping
+# rather than from a server-declared one, so this policy is deciding on inputs
+# the PEP controls.
+resourcePolicy:
+  version: default
+  resource: tool
+  rules:
+    - actions: ["tools/call"]
+      effect: EFFECT_ALLOW
+      roles: ["identity"]
+      condition:
+        match:
+          expr: request.resource.id == "get_local_weather"

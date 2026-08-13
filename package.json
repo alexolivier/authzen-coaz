@@ -6,8 +6,9 @@
   "scripts": {
     "start": "bun run src/index.ts",
     "inspect": "npx @modelcontextprotocol/inspector --config mcp.json",
-    "test": "bun test test/e2e.test.ts",
-    "tokens": "bun run scripts/tokens.ts"
+    "test": "bun test",
+    "tokens": "bun run scripts/tokens.ts",
+    "demo": "bun run scripts/demo.ts"
   },
   "dependencies": {
     "@hono/node-server": "^1.14.0",

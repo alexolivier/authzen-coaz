@@ -3,7 +3,6 @@ import { serve } from "@hono/node-server";
 import { randomUUID } from "node:crypto";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import {
-  CallToolRequestParamsSchema,
   ErrorCode,
   isJSONRPCRequest,
   JSONRPC_VERSION,
@@ -15,17 +14,17 @@ import type { AuthInfo } from "@modelcontextprotocol/sdk/server/auth/types.js";
 import { createServer } from "./server.js";
 import { AuthZenClient } from "./authzen/client.js";
 import { verifyAndExtractClaims, type TokenValidationConfig } from "./auth/token.js";
-import { DEFAULT_MAPPINGS } from "./coaz/default-mappings.js";
+import { DEFAULT_MAPPINGS, isPassThrough } from "./coaz/default-mappings.js";
 import { enforceMapping, type EnforceOptions } from "./coaz/pep.js";
 import {
   CoazError,
   COAZ_AUTHORIZATION_DENIAL,
   mappingError,
 } from "./coaz/errors.js";
-import { validateAuthZenMapping } from "./coaz/schema.js";
+import { parseMapping } from "./coaz/validate.js";
 import { tools } from "./tools/registry.js";
 import { log } from "./log.js";
-import type { AuthZenMapping } from "./coaz/types.js";
+import type { ParsedMapping } from "./coaz/types.js";
 
 const tokenConfig: TokenValidationConfig = {
   jwksUri: process.env.JWKS_URI ?? "http://localhost:8080/.well-known/jwks.json",
@@ -35,90 +34,103 @@ const tokenConfig: TokenValidationConfig = {
 const PDP_URL = process.env.PDP_URL ?? "http://localhost:3592";
 const PORT = parseInt(process.env.PORT ?? "3000", 10);
 
-// {{COAZMCP}} "The Subject-Identity Claim": `sub` by convention; a deployment
-// MAY designate an on-behalf-of claim so that `subject.id` carries the human
-// user rather than the agent.
 const enforceOptions: EnforceOptions = {
+  // `sub` by convention; a deployment whose token identifies the agent MAY
+  // designate an on-behalf-of claim so that `subject.id` carries the human user
+  // ({{COAZMCP}} 3.1).
   subjectIdentityClaim: process.env.SUBJECT_IDENTITY_CLAIM ?? "sub",
   serverResourceId: process.env.TOKEN_AUDIENCE ?? "coaz-mcp-server",
 };
 
 /**
- * Pass-through operations are never sent to the PDP and always proceed
- * ({{COAZMCP}} "Pass-through Operations"): `ping`, and all notifications (which
- * carry no `id` and are not JSON-RPC requests).
+ * {{COAZMCP}} 10.2 permits an authorization denial on a `tools/call` to be
+ * surfaced as a tool result with `isError` instead of a JSON-RPC error. The
+ * JSON-RPC error is the normative default; set this to opt into the alternative.
  */
-function isPassThrough(method: string): boolean {
-  return method === "ping" || method.startsWith("notifications/");
-}
+const DENIAL_AS_TOOL_RESULT = process.env.COAZ_DENIAL_AS_TOOL_RESULT === "true";
 
-for (const [method, mapping] of Object.entries(DEFAULT_MAPPINGS)) {
-  try {
-    validateAuthZenMapping(mapping);
-  } catch (err) {
-    throw new Error(
-      `Invalid DEFAULT_MAPPINGS entry "${method}": ${err instanceof Error ? err.message : String(err)}`,
-    );
-  }
-}
-
-// Validate every tool's declared mapping up front, so a malformed
-// x-authzen-mapping fails at startup rather than per request.
-for (const tool of tools) {
-  if (!tool.definition.coaz) continue;
-  try {
-    validateAuthZenMapping(tool.definition.inputSchema["x-authzen-mapping"]);
-  } catch (err) {
-    throw new Error(
-      `Invalid x-authzen-mapping for tool "${tool.definition.name}": ${err instanceof Error ? err.message : String(err)}`,
-    );
-  }
-}
-
-const pdpClient = new AuthZenClient(PDP_URL);
-await pdpClient.discover();
-
-interface MappingLookup {
-  mapping: AuthZenMapping;
-  defaultAction: string;
-}
-
-function lookupMapping(req: JSONRPCRequest): MappingLookup | undefined {
-  if (req.method === "tools/call") {
-    const parsed = CallToolRequestParamsSchema.safeParse(req.params);
-    if (!parsed.success) return undefined;
-    const tool = tools.find((t) => t.definition.name === parsed.data.name);
-    if (tool?.definition.coaz) {
-      return {
-        mapping: tool.definition.inputSchema["x-authzen-mapping"],
-        defaultAction: tool.definition.name,
-      };
+/**
+ * Validate every mapping up front, so a malformed one fails at startup rather
+ * than per request ({{COAZMCP}} 11.5). A tool declares a mapping by carrying
+ * `x-authzen-mapping` in its `inputSchema`; tools without one are authorized by
+ * the default `tools/call` mapping.
+ */
+function parseAll(): {
+  defaults: Map<string, ParsedMapping>;
+  declared: Map<string, ParsedMapping>;
+} {
+  const defaults = new Map<string, ParsedMapping>();
+  for (const [method, mapping] of Object.entries(DEFAULT_MAPPINGS)) {
+    try {
+      defaults.set(method, parseMapping(mapping));
+    } catch (err) {
+      throw new Error(
+        `Invalid default mapping for "${method}": ${err instanceof Error ? err.message : String(err)}`,
+      );
     }
   }
-  const mapping = DEFAULT_MAPPINGS[req.method];
-  return mapping ? { mapping, defaultAction: req.method } : undefined;
+
+  const declared = new Map<string, ParsedMapping>();
+  for (const tool of tools) {
+    const mapping = tool.definition.inputSchema["x-authzen-mapping"];
+    if (!mapping) continue;
+    try {
+      declared.set(tool.definition.name, parseMapping(mapping));
+    } catch (err) {
+      throw new Error(
+        `Invalid x-authzen-mapping for tool "${tool.definition.name}": ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
+  return { defaults, declared };
+}
+
+const { defaults: defaultMappings, declared: declaredMappings } = parseAll();
+
+const pdpClient = new AuthZenClient(PDP_URL, {
+  disableEvaluationsApi: process.env.AUTHZEN_DISABLE_EVALUATIONS_API === "true",
+});
+await pdpClient.discover();
+
+/**
+ * Step 2 of {{COAZMCP}} 9 — mapping selection. For a `tools/call` whose tool
+ * declares an `x-authzen-mapping`, use the declared mapping; otherwise use the
+ * default mapping for the method. A declared mapping overrides the default
+ * `tools/call` mapping for that tool only.
+ */
+function selectMapping(req: JSONRPCRequest): ParsedMapping | undefined {
+  if (req.method === "tools/call") {
+    const name = (req.params as { name?: unknown } | undefined)?.name;
+    if (typeof name === "string") {
+      const declared = declaredMappings.get(name);
+      if (declared) return declared;
+    }
+  }
+  return defaultMappings.get(req.method);
 }
 
 async function authorizeRequest(
   req: JSONRPCRequest,
   authInfo: AuthInfo | undefined,
 ): Promise<void> {
-  // Pass-through operations proceed without a PDP call.
+  // Step 1: pass-through operations proceed without a PDP call.
   if (isPassThrough(req.method)) return;
 
-  const found = lookupMapping(req);
-  if (!found) {
-    // A method that is neither pass-through nor has a mapping fails closed as
-    // an authorization denial ({{COAZMCP}} "Unknown Methods").
+  // Step 2. A method that is neither pass-through nor mapped MUST be denied, so
+  // that methods introduced by future MCP versions fail closed ({{COAZMCP}} 7.9).
+  const mapping = selectMapping(req);
+  if (!mapping) {
     throw new CoazError(
       COAZ_AUTHORIZATION_DENIAL,
-      `No mapping for method '${req.method}'; denied`,
+      `Access denied: no mapping is defined for method '${req.method}'`,
     );
   }
 
-  // Without a validated token the `token` input variable — and thus the
-  // trust-anchored `$token.sub` subject — cannot be populated, so the request
-  // cannot be constructed: a mapping error.
+  // Step 3: populate the input variables. The access token MUST be validated
+  // before its claims are used ({{COAZMCP}} 11.1); without it the `token`
+  // variable — and so the trust-anchored subject — cannot be populated, and the
+  // request cannot be constructed.
   if (!authInfo?.token) {
     throw mappingError("missing access token");
   }
@@ -132,11 +144,10 @@ async function authorizeRequest(
     );
   }
 
+  // Steps 4 through 7.
   await enforceMapping(
-    found.mapping,
-    found.defaultAction,
-    (req.params ?? {}) as Record<string, unknown>,
-    claims,
+    mapping,
+    { params: (req.params ?? {}) as Record<string, unknown>, token: claims },
     pdpClient,
     enforceOptions,
   );
@@ -154,7 +165,16 @@ interface JsonRpcResultResponse<T> {
   result: T;
 }
 
-function jsonRpcError(id: RequestId | undefined, code: number, message: string): JsonRpcErrorResponse {
+/**
+ * Each COAZ category is transported as a JSON-RPC 2.0 error response, whose
+ * `id` MUST equal the id of the request that caused it, or be null if the
+ * request id could not be determined ({{COAZMCP}} 10).
+ */
+function jsonRpcError(
+  id: RequestId | undefined,
+  code: number,
+  message: string,
+): JsonRpcErrorResponse {
   return { jsonrpc: JSONRPC_VERSION, id: id ?? null, error: { code, message } };
 }
 
@@ -191,7 +211,10 @@ app.all("/mcp", async (c) => {
     }
 
     if (Array.isArray(body)) {
-      return c.json(jsonRpcError(undefined, ErrorCode.InvalidRequest, "Batch requests not supported"), 400);
+      return c.json(
+        jsonRpcError(undefined, ErrorCode.InvalidRequest, "Batch requests not supported"),
+        400,
+      );
     }
 
     if (isJSONRPCRequest(body)) {
@@ -199,11 +222,8 @@ app.all("/mcp", async (c) => {
         await authorizeRequest(body, authInfo);
       } catch (err) {
         if (err instanceof CoazError) {
-          // The profile permits surfacing an authorization denial on a
-          // tools/call as a tool result with `isError` ({{COAZMCP}}
-          // "Authorization Denial"); mapping and PDP errors are reported as
-          // JSON-RPC error responses.
           const asToolResult =
+            DENIAL_AS_TOOL_RESULT &&
             body.method === "tools/call" &&
             err.code === COAZ_AUTHORIZATION_DENIAL;
           return c.json(
