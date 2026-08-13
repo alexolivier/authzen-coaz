@@ -1,4 +1,14 @@
 apiVersion: api.cerbos.dev/v1
+# Decides the `get_customer` declared mapping (COAZ-MCP 8.1). The Cerbos AuthZEN
+# adapter maps the AuthZEN subject.type onto the principal's role, and this
+# mapping sets subject.type from the `role` token claim.
+#
+# NOTE: subject.type originates from a declared mapping and is therefore
+# untrusted input (COAZ-MCP 11.4) — only the verified subject.id is trustworthy
+# as the authenticated identity. That is tolerable here because this server is
+# its own PEP, so the mapping author and the enforcement point are the same
+# party. Where a gateway enforces a mapping authored by an MCP server, a policy
+# MUST NOT grant privilege on the basis of subject.type.
 resourcePolicy:
   version: default
   resource: customer

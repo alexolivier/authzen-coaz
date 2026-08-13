@@ -47,10 +47,13 @@ export async function createServer(): Promise<McpServer> {
     );
   }
 
+  // Serve each tool's own inputSchema so that any declared `x-authzen-mapping`
+  // travels in the tools/list response, where a gateway acting as the PEP — and
+  // the client — can see it ({{COAZMCP}} 2.1, 6). No marker field accompanies
+  // it: its presence is what marks the tool.
   mcpServer.server.setRequestHandler(ListToolsRequestSchema, async () => ({
     tools: tools.map((t) => ({
       name: t.definition.name,
-      coaz: t.definition.coaz,
       description: t.definition.description,
       inputSchema: t.definition.inputSchema,
     })),

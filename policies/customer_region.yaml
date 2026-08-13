@@ -1,4 +1,10 @@
 apiVersion: api.cerbos.dev/v1
+# Decides both entries of the `transfer_customer` declared mapping, which uses
+# the `evaluations` envelope (COAZ-MCP 8.2): read on the source region and write
+# on the destination. Both decisions must be permits for the call to proceed.
+#
+# As in policies/customer.yaml, the role and the department attribute reach the
+# PDP through a declared mapping and are untrusted input (COAZ-MCP 11.4).
 resourcePolicy:
   version: default
   resource: customer_region

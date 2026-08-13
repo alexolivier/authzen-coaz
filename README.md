@@ -1,133 +1,157 @@
-# COAZ Reference MCP Server
+# COAZ-MCP reference server
 
-A reference implementation of the [COAZ Profile for the Model Context Protocol](https://github.com/openid/authzen/blob/main/profiles/authzen-mcp-profile-1_0.md), which is itself a profile of the protocol-neutral [COAZ framework](https://github.com/openid/authzen/blob/main/profiles/authzen-coaz-framework-1_0.md). It demonstrates how MCP tools can declare fine-grained authorization requirements via `x-authzen-mapping`, and how a Policy Enforcement Point (PEP) resolves those mappings into [AuthZEN Authorization API](https://openid.net/specs/authorization-api-1_0.html) requests against a Policy Decision Point (PDP).
+This server implements [COAZ-MCP](https://openid.github.io/authzen/authzen-coaz-mcp-binding-1_0.html), the COAZ binding for the Model Context Protocol. Every MCP message is authorized by an AuthZEN Policy Decision Point (PDP) before it takes effect, and a tool can declare in its own input schema how it is to be authorized.
 
-This demo uses [Cerbos](https://cerbos.dev) as the AuthZEN-compatible PDP.
+COAZ-MCP is a binding of the protocol-neutral [COAZ framework](https://openid.github.io/authzen/authzen-coaz-framework-1_0.html). Both are OpenID AuthZEN drafts. The constructed request and the decision response are defined by the [AuthZEN Authorization API](https://openid.net/specs/authorization-api-1_0.html).
 
-## What is COAZ?
+The demo runs against a [Cerbos PDP](https://cerbos.dev), which implements that API.
 
-COAZ (Compatible with OpenID AuthZen, pronounced "cozy") is a framework for mapping the information model of a protocol into an AuthZEN Subject-Action-Resource-Context (SARC) request. The MCP profile binds that framework to MCP's JSON-RPC information model, enabling MCP gateways and servers to perform fine-grained, parameter-level authorization checks before a message takes effect.
+![How an MCP call becomes an authorization decision](docs/coaz-flow.svg)
 
-Each COAZ-enabled tool declares an `x-authzen-mapping` in its `inputSchema` that describes how tool arguments and JWT token claims map to an AuthZEN evaluation request:
+<sub>Diagram source: [`docs/coaz-flow.html`](docs/coaz-flow.html)</sub>
+
+[DEMO.md](DEMO.md) is a narrated walkthrough of that flow, showing the mapping the PEP selected, the AuthZEN request it constructed, and the decision it enforced for each call. `bun run demo` runs the sequence against a live PDP and rewrites the file from the result, so it is generated rather than maintained by hand.
+
+## Authorization flow
+
+A mapping is a template for an AuthZEN request in which any leaf value can be an expression. Authorization is the resolution of that template against a live request. It runs at the JSON-RPC layer in `src/index.ts`, before a message reaches the MCP SDK.
+
+Two operations bypass it. `ping` and all notifications (`notifications/*`) are pass-through operations. That set is exhaustive: no other method proceeds without a decision.
+
+### Input variables
+
+Expressions reference two variables and no others.
+
+| Variable | Source |
+|----------|--------|
+| `params` | The `params` object of the JSON-RPC request. For `tools/call` this holds `params.name` and `params.arguments`. |
+| `token` | The complete decoded claims of the access token. |
+
+The access token is validated before its claims are read. Its signature, issuer, audience, and expiry must all pass. A missing or invalid token means the AuthZEN request cannot be constructed, which is a mapping error rather than a denial.
+
+### Mapping selection
+
+A tool declares a mapping by carrying `x-authzen-mapping` inside its `inputSchema`. The presence of that key is the only marker. There is no separate flag, and its absence means the default mapping applies.
+
+A declared mapping overrides the default `tools/call` mapping for that tool alone. A default mapping is fixed by the binding, one per MCP method. See [Default mappings](#default-mappings).
+
+A method that is neither pass-through nor mapped is denied, so methods introduced by future MCP versions fail closed.
+
+A declared mapping travels in the `tools/list` response. A gateway can therefore enforce a mapping authored by a server whose business logic it does not know, and a client can read how a call will be authorized before making it.
+
+### Envelopes
+
+A mapping is a JSON object with exactly one top-level member, its envelope. The envelope key names the AuthZEN API to call, and its value templates that API's request body.
+
+| Envelope | AuthZEN API | Use |
+|----------|-------------|-----|
+| `evaluation` | Access Evaluation | One decision. Every default mapping uses it, and it is RECOMMENDED for declared mappings that need one decision. |
+| `evaluations` | Access Evaluations | A tool whose single invocation requires several decisions. |
+
+A mapping with no top-level member, with more than one, or with an unrecognised key is malformed and is a mapping error.
 
 ```json
 {
-  "name": "get_customer",
-  "coaz": true,
-  "inputSchema": {
-    "type": "object",
-    "properties": {
-      "customer_id": { "type": "string" }
-    },
-    "x-authzen-mapping": {
-      "subject": { "type": "$token.role", "id": "$token.sub" },
-      "context": { "agent": "$token.?client_id" },
-      "evaluations": [
-        {
-          "resource": {
-            "type": "customer",
-            "id": "$params.arguments.customer_id"
-          }
-        }
-      ]
-    }
+  "evaluation": {
+    "subject":  { "type": "identity", "id": "$token.sub" },
+    "action":   { "name": "get_customer" },
+    "resource": { "type": "customer", "id": "$params.arguments.customer_id" },
+    "context":  { "agent": "$token.?client_id" }
   }
 }
 ```
 
 ### Literals and expressions
 
-Every leaf value in a mapping is either a **literal** or a **CEL expression**, distinguished syntactically per the profile:
+Every leaf value is a literal or an expression, distinguished by one character.
 
-- A string beginning with a single `$` is a [CEL](https://cel.dev/) expression; the text after the `$` is evaluated (e.g. `$token.sub`, `$params.arguments.customer_id`).
-- Any other value is a literal, used verbatim (e.g. `customer`, `read`, the number `10`, `true`).
-- To write a literal string that begins with `$`, double the leading `$`: `$$50` denotes the literal `$50`.
+- A string beginning with `$` is a [CEL](https://cel.dev/) expression, and the text after the `$` is evaluated. Only the leading `$` is the discriminator, so the remainder is ordinary CEL: `$params.ref.type == 'ref/prompt' ? params.ref.name : params.ref.uri`.
+- Any other value is a literal, used verbatim: `customer`, `10`, `true`.
+- `$$50` denotes the literal string `$50`.
 
-Expressions are evaluated against a context containing `params` (the JSON-RPC `params` object — for `tools/call` this exposes `params.arguments` and `params.name`) and `token` (the caller's decoded JWT claims). Selecting a field that may be absent uses CEL **optional selection** (`$token.?client_id`); an absent optional causes its field to be omitted from the request, while selecting a missing field without `.?` is a mapping error. If `action` is omitted on an evaluation entry, it defaults to `{ "name": "<tool_name>" }`.
+An expression must produce a single JSON value. Use CEL optional selection (`$token.?client_id`) for a field that can be absent, which omits the field when the key is missing. Plain selection on a missing key is an evaluation error, as is an expression that yields absent or null for a required field (`subject`, `action`, or `resource`).
 
-CEL is evaluated with [`@marcbachmann/cel-js`](https://github.com/marcbachmann/cel-js), which supports optional types, the `has()` macro, ternaries, and list/map literals.
+Custom attributes belong under an object's `properties` key, not as siblings. The PEP rejects `subject.department` and accepts `subject.properties.department`.
 
-### Trust-anchored subject identity
+CEL is evaluated with [`@marcbachmann/cel-js`](https://github.com/marcbachmann/cel-js), which supports optional types, the `has()` macro, ternaries, and list and map literals.
 
-`subject.id` is **trust-anchored** by verification ([framework §3.8](https://github.com/openid/authzen/blob/main/profiles/authzen-coaz-framework-1_0.md)). Every mapping must set `subject.id` to an expression resolving to the subject-identity claim — `$token.sub` by default — and the PEP verifies that the resolved value equals that claim in the validated token. A mismatch, an absent `subject.id`, or a per-evaluation `subject` is a mapping error. This stops a declared mapping from asserting the identity of a principal the caller never authenticated as. Every other declared attribute (`subject.type`, `action`, `resource`, `context`) is untrusted input to the PDP. If a mapping omits `subject.type`, the PEP supplies `identity`.
+### Subject identity anchoring
 
-A deployment where the access token's `sub` identifies the *agent* rather than the human user can designate an on-behalf-of claim via the `SUBJECT_IDENTITY_CLAIM` environment variable; the PEP then verifies `subject.id` against that claim instead.
+`subject.id` is the binding's only trust-anchored field, enforced by verification. The PEP applies three rules in order.
 
-## Default mappers
+1. **Omitted.** A mapping that omits `subject` or `subject.id` receives the default subject identifier, `$token.sub`, so every request carries a token-anchored subject. An omitted `subject.type` becomes `identity`.
+2. **Anchored.** Where a mapping sets `subject.id` to the subject-identity claim, the PEP verifies that the resolved value equals that claim in the validated token. A mismatch is a mapping error and the PDP is not called. This prevents an MCP server, which is the party being authorized, from asserting the identity of a principal the caller never authenticated as.
+3. **Overridden.** A mapping can source `subject.id` from elsewhere, for agentic deployments whose acting-user identity is not carried in a verifiable claim. The PEP cannot verify such a value, so it emits a warning. That identity is asserted by the mapping author rather than anchored to the token.
 
-Tool-level `x-authzen-mapping` only covers `tools/call`. For every other in-scope MCP JSON-RPC method (`initialize`, `tools/list`, `resources/read`, `prompts/get`, `tasks/get`, etc.), the server applies a built-in default mapping defined in `src/coaz/default-mappings.ts`. These follow the conventions in the MCP profile:
+A mapping using the `evaluations` envelope must not set `subject` inside an entry. The single top-level subject applies to every decision, and a per-entry subject is rejected as a mapping error. This closes off identity smuggling.
 
-- `subject` is always `{ type: "identity", id: "$token.sub" }`.
-- `context.agent` is the JWT `client_id`, via optional selection (`$token.?client_id`) so it is omitted when the token has no `client_id`.
-- `resource` is `mcp_server` (id = `$token.aud`) for server-scoped methods, or the specific MCP primitive for resource/prompt/task methods (e.g. `resource.id = $params.uri` for `resources/read`).
-- `action.name` is the JSON-RPC method name (or, for the default `tools/call` mapping that fires on non-COAZ tools, the tool name from `$params.name`).
+Every other value a declared mapping produces is untrusted input to the PDP: `action`, `resource`, `context`, and all subject attributes except the verified `subject.id`, including `subject.type`. Policies must not treat them as authoritative for identity or privilege. See [Conformance notes](#conformance-notes).
 
-Authorization runs at the JSON-RPC layer in `src/index.ts` before the request reaches the MCP SDK.
+Set `SUBJECT_IDENTITY_CLAIM` where the access token identifies the agent rather than the human user. The PEP then substitutes and verifies against that claim.
 
-- **Pass-through operations** proceed without a PDP call: `ping` and all notifications (`notifications/*`, which carry no `id`).
-- **Unknown methods** — anything that is neither pass-through nor mapped — are **denied** and fail closed, so methods added by future MCP versions never bypass authorization.
-- **Server-initiated requests** (`sampling/createMessage`, `elicitation/create`, `roots/list`) are out of scope for this profile version and have no default mapping.
+### PDP request
 
-For `tools/call` on a COAZ tool, the per-tool `x-authzen-mapping` overrides the default `tools/call` mapping for that tool only.
+The envelope selects the endpoint. `evaluation` calls the Access Evaluation API and `evaluations` calls the Access Evaluations API. Both are discovered from `/.well-known/authzen-configuration`.
 
-The `policies/mcp_server.yaml` Cerbos policy permits framework methods (`initialize`, `tools/list`, etc.) for any holder of a valid token. Production deployments would write more restrictive policies.
+`resource.id` must resolve to a single string. Server-scoped mappings source it from `$token.aud`, which [RFC 7519](https://www.rfc-editor.org/rfc/rfc7519) permits to be an array. The PEP selects the member identifying this server, taken from `TOKEN_AUDIENCE`, and treats a failure to resolve exactly one value as a mapping error.
 
-### Error handling
+A PDP must advertise `access_evaluation_endpoint`. The batch endpoint is optional. Where a mapping uses the `evaluations` envelope and the PDP advertises no batch endpoint, the PEP issues one Access Evaluation per entry and applies the top-level defaults to each. Set `AUTHZEN_DISABLE_EVALUATIONS_API=true` to exercise that path.
 
-The PEP reports the three COAZ error categories as JSON-RPC 2.0 error responses, always failing closed:
+### Decision enforcement
 
-| Category | When | JSON-RPC code |
-|----------|------|---------------|
-| Mapping error | Cannot construct a valid request (bad/missing token, expression failure, `subject.id` mismatch, malformed mapping) | `-32602` |
-| Authorization denial | PDP returns a deny for any evaluation, or the method is unknown | `-32001` |
-| PDP communication error | PEP cannot reach the PDP or gets an invalid response | `-32603` |
+The message proceeds only when every decision is a permit. Otherwise it is refused, and the COAZ category is reported as a JSON-RPC 2.0 error whose `id` matches the request.
 
-For a `tools/call`, an authorization denial may instead be surfaced as a tool result with `isError: true` (as this server does), per the profile.
+| Category | Condition | Code |
+|----------|-----------|------|
+| Mapping error | The PEP cannot construct a valid request: a bad or missing token, an expression failure, a `subject.id` mismatch, or a malformed mapping. | `-32602` |
+| Authorization denial | The PDP denies any decision, or the method is unknown. | `-32001` |
+| PDP communication error | The PEP cannot reach the PDP, or receives an invalid response. | `-32603` |
 
-## Demo MCP primitives
+`-32001` lies in the JSON-RPC range reserved for implementation-defined server errors (`-32000` to `-32099`). A code outside that range is non-conformant. The binding also permits a `tools/call` denial to be surfaced as a tool result with `isError` set to `true`; set `COAZ_DENIAL_AS_TOOL_RESULT=true` for that behavior.
 
-The reference server exposes one example of each MCP primitive that supports server-side authorization, so each AuthZEN check is exercised end-to-end against the PDP.
+## Default mappings
 
-| Primitive | Method(s) gated | What it demonstrates |
-|-----------|-----------------|----------------------|
-| Tool | `tools/call` | Per-tool `x-authzen-mapping` (RBAC and ABAC + multi-evaluation) |
-| Resource (static) | `resources/read` | Default mapper checks `resource.id = params.uri` per URI |
-| Resource (template) | `resources/read` | Same default mapper applied to a templated URI like `customer://{id}` |
-| Prompt | `prompts/get` | Default mapper checks `resource.id = params.name` per prompt name |
-| Server-scoped methods | `initialize`, `tools/list`, `resources/list`, `resources/templates/list`, `prompts/list`, … | Default mapper checks `resource = mcp_server` |
+Default mappings are defined in `src/coaz/default-mappings.ts`. Each uses the `evaluation` envelope, sets `subject` to `{ "type": "identity", "id": "$token.sub" }`, and sets `context.agent` to `$token.?client_id`.
 
-Resources and prompts use the **default mappers** in `src/coaz/default-mappings.ts` rather than declaring their own `x-authzen-mapping` — that's how the AuthZEN-MCP profile expects most non-tool primitives to work. Per-item authorization comes from the Cerbos policies, which match on `request.resource.id` (the URI / prompt name).
+| Method | `action.name` | `resource.type` / `resource.id` |
+|--------|---------------|----------------------------------|
+| `initialize` | `initialize` | `mcp_server` / `$token.aud`, plus `context.protocol_version` |
+| `tools/list`, `resources/list`, `prompts/list`, `tasks/list` | the method name | `mcp_server` / `$token.aud` |
+| `logging/setLevel` | `logging/setLevel` | `mcp_server` / `$token.aud`, plus `context.level` |
+| `tools/call` | `tools/call` | `tool` / `$params.name` |
+| `resources/read`, `resources/subscribe`, `resources/unsubscribe` | the method name | `resource` / `$params.uri` |
+| `prompts/get` | `prompts/get` | `prompt` / `$params.name` |
+| `completion/complete` | `completion/complete` | `prompt` or `resource`, selected from `params.ref.type` |
+| `tasks/get`, `tasks/result`, `tasks/cancel` | the method name | `task` / `$params.taskId` |
 
-## Demo tools
+Server-initiated requests (`sampling/createMessage`, `elicitation/create`, and `roots/list`) are out of scope for this version of the binding. They travel from server to client, where the client's access token is not the appropriate identity.
 
-The PEP always calls the AuthZEN batch `evaluations` endpoint, whether the mapping declares one entry or many. The PDP must advertise `access_evaluations_endpoint` in its `.well-known/authzen-configuration`.
+Every mapping, default and declared, is validated at startup, so a malformed mapping fails before the first request rather than on each one.
 
-### `get_customer` — RBAC, single evaluation
+## Demo contents
 
-Looks up a customer by ID. Demonstrates role-based access control: `admin` and `agent` roles are permitted, `viewer` is denied.
+| Primitive | Method gated | Behavior demonstrated |
+|-----------|--------------|-----------------------|
+| Tool with a declared mapping | `tools/call` | Per-tool `x-authzen-mapping` in both envelopes |
+| Tool without a declared mapping | `tools/call` | The default mapping: `tool` resource, `identity` subject |
+| Resource, static and templated | `resources/read` | Default mapping matching on `resource.id = params.uri` |
+| Prompt | `prompts/get` | Default mapping matching on `resource.id = params.name` |
+| Server-scoped methods | `initialize`, `tools/list` | Default mapping matching on `resource = mcp_server` |
 
-The `x-authzen-mapping` produces an AuthZEN `evaluations` request with one entry:
+### Tools
+
+`get_customer` declares a mapping using the `evaluation` envelope. Access is role-based: `admin` and `agent` are permitted, and `viewer` is denied.
 
 ```json
 {
-  "subject": { "type": "agent", "id": "bob@example.com" },
-  "context": { "agent": "support-agent-v2" },
-  "evaluations": [
-    {
-      "action":   { "name": "get_customer" },
-      "resource": { "type": "customer", "id": "cust-123" }
-    }
-  ]
+  "subject":  { "type": "agent", "id": "bob@example.com" },
+  "action":   { "name": "get_customer" },
+  "resource": { "type": "customer", "id": "cust-123" },
+  "context":  { "agent": "support-agent-v2" }
 }
 ```
 
-### `transfer_customer` — ABAC + multi-evaluation
-
-Transfers a customer between regions. Requires `read` on the source region and `write` on the destination region. Demonstrates two things:
-
-**Multi-evaluation** — The mapping declares two entries in the `evaluations` array. Both checks must pass.
-
-**Attribute-based access control** — The subject's `properties.department` is sourced from the JWT (`$token.department`). The PDP policy requires `admin` role AND `department == "platform-ops"`. An admin in the wrong department is denied.
+`transfer_customer` declares a mapping using the `evaluations` envelope. It requires `read` on the source region and `write` on the destination, and both decisions must permit. `properties.department` is taken from the access token. `policies/customer_region.yaml` requires the `admin` role and `department == "platform-ops"`, so an admin in another department is denied. The shared subject and context stay at the top level of the request.
 
 ```json
 {
@@ -140,72 +164,53 @@ Transfers a customer between regions. Requires `read` on the source region and `
 }
 ```
 
-## Demo resources
+`get_local_weather` carries no `x-authzen-mapping`, so the default `tools/call` mapping applies and the tool itself is the resource.
 
-Three static resources plus a template, all gated by the default `resources/read` mapper. The `policies/resource.yaml` policy permits the `identity` role only when `request.resource.id` (the URI) starts with `doc://public/`, `customers://`, or `customer://`.
+```json
+{
+  "subject":  { "type": "identity", "id": "charlie@example.com" },
+  "action":   { "name": "tools/call" },
+  "resource": { "type": "tool", "id": "get_local_weather" },
+  "context":  { "agent": "dashboard-app" }
+}
+```
 
-| URI | Allowed |
-|-----|---------|
-| `doc://public/readme` | yes |
-| `doc://internal/runbook` | denied |
-| `customers://index` | yes |
-| `customer://{id}` (template, e.g. `customer://cust-123`) | yes |
+The subject here is the binding's `identity` subject rather than a server-declared role, so `policies/tool.yaml` permits the call for any authenticated caller, including `viewer`, who is denied `get_customer`.
 
-## Demo prompts
+### Resources and prompts
 
-Two prompts gated by the default `prompts/get` mapper. The `policies/prompt.yaml` policy permits the `identity` role only when `request.resource.id` (the prompt name) is `summarize_customer`.
+Resources and prompts use the default mappings. `policies/resource.yaml` and `policies/prompt.yaml` match on `request.resource.id`.
 
-| Prompt | Allowed |
-|--------|---------|
-| `summarize_customer` | yes |
-| `incident_report` | denied |
+| URI or prompt name | Decision |
+|--------------------|----------|
+| `doc://public/readme` | permit |
+| `doc://internal/runbook` | deny |
+| `customers://index` | permit |
+| `customer://{id}`, for example `customer://cust-123` | permit |
+| `summarize_customer` | permit |
+| `incident_report` | deny |
 
-## Demo personas
+### Personas
 
-| Name | Role | Department | `get_customer` | `transfer_customer` |
-|------|------|------------|----------------|---------------------|
-| alice | admin | platform-ops | allowed | allowed |
-| bob | agent | support | allowed | denied (wrong role) |
-| charlie | viewer | support | denied (wrong role) | denied (wrong role) |
+`bun run tokens` signs one access token per persona.
 
-## Prerequisites
-
-- [Bun](https://bun.sh) v1.0+
-- [Docker](https://docs.docker.com/get-docker/) (for the Cerbos PDP)
+| Name | Role | Department | `get_customer` | `transfer_customer` | `get_local_weather` |
+|------|------|------------|----------------|---------------------|---------------------|
+| alice | admin | platform-ops | permit | permit | permit |
+| bob | agent | support | permit | deny, wrong role | permit |
+| charlie | viewer | support | deny, wrong role | deny, wrong role | permit |
 
 ## Running the demo
 
-### 1. Install dependencies
+Requires [Bun](https://bun.sh) and [Docker](https://docs.docker.com/get-docker/). Verified on Bun 1.3.
 
 ```sh
 bun install
+docker compose up -d        # Cerbos PDP, with the policies in policies/
+bun run tokens              # signs a token per persona and serves JWKS; leave running
 ```
 
-### 2. Start the PDP
-
-```sh
-docker compose up -d
-```
-
-This starts [Cerbos](https://cerbos.dev) with the policies in `policies/` and audit decision logs to stdout. View them with:
-
-```sh
-docker compose logs -f
-```
-
-### 3. Generate tokens and start the JWKS server
-
-```sh
-bun run tokens
-```
-
-This generates signed JWTs for each persona and serves the JWKS endpoint. Keep this running — the MCP server needs it to verify tokens.
-
-The output will show the tokens and the env vars needed for the next step.
-
-### 4. Start the MCP server
-
-In a separate terminal, using the env vars printed by the token script:
+Start the server in a second terminal, using the environment variables printed by the token script.
 
 ```sh
 JWKS_URI=http://localhost:9200/.well-known/jwks.json \
@@ -214,57 +219,77 @@ TOKEN_AUDIENCE=coaz-mcp-server \
 bun run start
 ```
 
-### 5. Make requests
+Run `bun run inspect` to drive the server with the [MCP Inspector](https://github.com/modelcontextprotocol/inspector), or connect any MCP client to `http://localhost:3000/mcp` with an `Authorization: Bearer <token>` header.
 
-Use the [MCP Inspector](https://github.com/modelcontextprotocol/inspector) to interact with the server:
+`bun run demo` needs neither of the two preceding steps. It starts its own JWKS endpoint and server on ports 9401 and 9400, drives the sequence recorded in [DEMO.md](DEMO.md), and shuts down.
 
-```sh
-bun run inspect
-```
+### Configuration
 
-Or connect any MCP client to `http://localhost:3000/mcp`, passing an `Authorization: Bearer <token>` header with one of the tokens from step 3.
+| Variable | Default | Purpose |
+|----------|---------|---------|
+| `PORT` | `3000` | MCP server port |
+| `PDP_URL` | `http://localhost:3592` | PDP base URL; discovery is at `/.well-known/authzen-configuration` |
+| `JWKS_URI`, `TOKEN_ISSUER`, `TOKEN_AUDIENCE` | none | Access token validation. `TOKEN_AUDIENCE` is also this server's resource identifier. |
+| `SUBJECT_IDENTITY_CLAIM` | `sub` | The subject-identity claim. Set an on-behalf-of claim where the token identifies the agent. |
+| `AUTHZEN_DISABLE_EVALUATIONS_API` | `false` | Ignore the PDP's batch endpoint and split an `evaluations` mapping into one request per entry |
+| `COAZ_DENIAL_AS_TOOL_RESULT` | `false` | Surface a `tools/call` denial as a tool result with `isError` instead of a JSON-RPC error |
 
-### What to look for
+### Log output
 
-The MCP server console shows the full authorization flow for each tool call:
+Each call is traced across these prefixes.
 
-1. **`[TOOL]`** — The tool name and arguments
-2. **`[AUTH]`** — JWT verification (subject and role from the token)
-3. **`[COAZ]`** — The `x-authzen-mapping` from the tool definition, then the resolved AuthZEN request with CEL expressions evaluated against tool arguments and token claims
-4. **`[PDP]`** — AuthZEN endpoint discovery (on first call)
-5. **`[COAZ]`** — The AuthZEN response with the PDP's decision
+| Prefix | Stage |
+|--------|-------|
+| `[MCP]` | Transport and session lifecycle |
+| `[AUTH]` | Access token verification |
+| `[COAZ]` | The selected mapping and its envelope, then the decisions and the outcome |
+| `[PDP]` | Discovery on the first call, then the constructed AuthZEN request and the response |
+| `[COAZ WARN]` | A mapping set `subject.id` from a source the PEP cannot verify |
+| `[TOOL]` | The tool handler, reached only after a permit |
 
-The Cerbos container logs (`docker compose logs -f`) show the corresponding decision audit trail with the matched policy.
+`docker compose logs -f` shows the matching Cerbos PDP decision audit trail.
 
-## Running tests
-
-The e2e tests require the PDP to be running:
+### Tests
 
 ```sh
 docker compose up -d
 bun test
 ```
 
+`test/mapping.test.ts` checks the binding's rules against a stub PDP: envelopes, the discriminator, subject anchoring and substitution, `aud` narrowing, and the error categories. `test/e2e.test.ts` drives the running server against a Cerbos PDP, including the fallback for a PDP with no batch endpoint.
+
+## Conformance notes
+
+This implementation follows the drafts literally in three places where a reader might expect other behavior.
+
+1. **`resources/templates/list` is denied.** It is a current MCP method, but the binding's default mapping table in §7 does not list it, so §7.9 applies and the method is unknown. Adding a local mapping would not be conformant, because the pass-through set is the only set that proceeds without a decision. Whether the omission is intended has not been confirmed with the specification authors.
+2. **The `completion/complete` figure in §7.5 carries inner `$` signs**, in `... ? $params.ref.name : $params.ref.uri`. Under §4 only the leading `$` is the discriminator and the remainder is CEL, so this implementation uses the form without them.
+3. **The demo policies decide on `subject.type`**, which a declared mapping supplies. §11.4 states that such attributes are untrusted. This is acceptable here because the server is its own PEP, so the mapping author and the enforcement point are the same party. Where a gateway enforces a server-authored mapping, a policy must decide on the verified `subject.id` instead. The constraint is recorded in `policies/customer.yaml`.
+
 ## Project structure
 
 ```
 src/
-  index.ts              HTTP server, session management
-  server.ts             MCP server setup, tool registration
-  auth/token.ts         JWT verification via JWKS
-  authzen/client.ts     AuthZEN PDP client (discovery + evaluations)
-  authzen/types.ts      AuthZEN request/response types
-  coaz/pep.ts           Policy Enforcement Point — resolves mappings, verifies subject, calls PDP
-  coaz/resolver.ts      Literal/expression resolution (CEL via @marcbachmann/cel-js)
-  coaz/errors.ts        COAZ error categories and JSON-RPC error codes
-  coaz/default-mappings.ts  Built-in per-method default mappings
-  coaz/schema.ts        Zod validation of x-authzen-mapping
-  coaz/types.ts         COAZ type definitions
-  tools/                Tool definitions and handlers
-  resources/            Reference resources (static + template)
-  prompts/              Reference prompts
-policies/               Cerbos policy files
-scripts/tokens.ts       Token generation + JWKS server
-test/e2e.test.ts        End-to-end tests
-spec.md                 The COAZ MCP profile specification
+  index.ts                  HTTP transport, mapping selection, JSON-RPC error transport
+  server.ts                 MCP server setup, tool registration, tools/list
+  auth/token.ts             Access token verification via JWKS
+  authzen/client.ts         PDP client: discovery, Access Evaluation, Access Evaluations, fallback
+  authzen/types.ts          AuthZEN request and response types
+  coaz/pep.ts               PEP: resolution, subject anchoring, decision enforcement
+  coaz/resolver.ts          Literal and expression resolution
+  coaz/validate.ts          Mapping validation: envelope, shape, per-entry subject
+  coaz/default-mappings.ts  Per-method default mappings and the pass-through set
+  coaz/errors.ts            COAZ categories and their JSON-RPC codes
+  coaz/types.ts             Mapping and tool types
+  tools/                    Tool definitions and handlers
+  resources/                Reference resources, static and templated
+  prompts/                  Reference prompts
+policies/                   Cerbos policies
+scripts/tokens.ts           Token generation and JWKS server
+scripts/demo.ts             Narrated walkthrough; generates DEMO.md
+test/mapping.test.ts        Binding conformance tests against a stub PDP
+test/e2e.test.ts            End-to-end tests against a Cerbos PDP
+docs/coaz-flow.html         Flow diagram source
+docs/coaz-flow.svg          Flow diagram, embedded above
+DEMO.md                     Walkthrough transcript
 ```
